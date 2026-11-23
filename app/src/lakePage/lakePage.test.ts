@@ -4,7 +4,7 @@ import { findBannedClaims } from "../content";
 import { fixtureMessage, frozenFixture, makeFile, makeLake } from "../fixtures";
 import { sentinel2Url } from "../links";
 import { provinceName } from "../provinces";
-import type { Lake } from "../lakes";
+import { keepValidLakes, processingNote, splitChecks, type Lake } from "../lakes";
 import { rulesFor } from "../testCss";
 import { createLakePage } from "./lakePage";
 import lakeCss from "./lakePage.css?raw";
@@ -56,14 +56,20 @@ describe("the processing-update note", () => {
     expect(note(passu([]))).toBeNull();
     expect(note(passu([pass(true, null)]))).toBeNull();
   });
-  it("is computed from the shipped data: Passu has it", async () => {
-    const real = (await import("../../public/data/lakes.json")).default as unknown as import("../lakes").LakesFile;
-    const p = real.lakes.find((l) => l.id === "passu")!;
-    const el = document.createElement("div");
-    document.body.append(el);
-    createLakePage(el, { file: real, lakeId: "passu", onRoute: vi.fn() });
-    expect(p.status.level_passes!.some((x) => x.new_version === true && x.crid === "P05036")).toBe(true);
-    expect(el.querySelector('[data-role="lp-processing-note"]')!.textContent).toContain("(P05036)");
+  // no named lake: the weekly refresh changes which lakes carry a level set by a processing update
+  it("is computed from the shipped data: every lake page shows it exactly when the lake's data calls for it", async () => {
+    const raw = (await import("../../public/data/lakes.json")).default as unknown as import("../lakes").LakesFile;
+    const real = splitChecks(keepValidLakes(raw)); // as loadLakes hands it to the page
+    for (const l of real.lakes) {
+      const el = document.createElement("div");
+      document.body.append(el);
+      createLakePage(el, { file: real, lakeId: l.id, onRoute: vi.fn() });
+      const shown = el.querySelector('[data-role="lp-processing-note"]');
+      const want = processingNote(l);
+      expect(shown?.textContent ?? null, l.id).toBe(want);
+      if (want) expect(want).toMatch(/\(P\d+\)/);
+      el.remove();
+    }
   });
 });
 
