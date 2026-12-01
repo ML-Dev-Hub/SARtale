@@ -1086,3 +1086,154 @@ def test_w02_a_change_outside_the_science_still_publishes(tmp_path):
 
 def test_the_artifact_science_covers_the_inventory():
     assert "processing/inventory" in data_artifact.SCIENCE
+
+
+# ---- window_cache.py: the NISAR window cache kept in the window-cache release ---------------------------------
+
+window_cache = load_script("window_cache")
+
+
+def _cache(root):
+    """A cache with lake a (windows, a DEM, a half-written window), lake b with no window and a stray folder."""
+    (root / "a" / "dem").mkdir(parents=True)
+    (root / "a" / "2026-07-01_156A_P05023.npz").write_bytes(b"one")
+    (root / "a" / "dem" / "cop30.npz").write_bytes(b"dem")
+    (root / "a" / "2026-07-13_156A_P05023.npz.part").write_bytes(b"half")
+    (root / "a" / "dem" / "x.tmp.npz").write_bytes(b"half")
+    (root / "b").mkdir()
+    (root / "b" / "notes.txt").write_text("no window", encoding="utf-8")
+    (root / "Bad Name").mkdir()
+    (root / "Bad Name" / "w.npz").write_bytes(b"w")
+    (root / "passes.json").write_text("{}", encoding="utf-8")
+    return root
+
+
+def test_window_cache_packs_one_file_per_lake_and_unpacks_it_back(tmp_path):
+    cache = _cache(tmp_path / "cache")
+    out = tmp_path / "out"
+    assert window_cache.pack(cache, out) == ["a"]
+    assert sorted(p.name for p in out.iterdir()) == ["a.tar"]
+    fresh = tmp_path / "fresh"
+    assert window_cache.unpack(out, fresh) == ["a"]
+    files = sorted(str(p.relative_to(fresh)).replace("\\", "/") for p in fresh.rglob("*") if p.is_file())
+    assert files == ["a/2026-07-01_156A_P05023.npz", "a/dem/cop30.npz"], "no half-written files travel"
+    assert (fresh / "a" / "dem" / "cop30.npz").read_bytes() == b"dem"
+
+
+def _tar(path, members):
+    import io
+    import tarfile
+
+    with tarfile.open(path, "w") as tar:
+        for name, kind in members:
+            info = tarfile.TarInfo(name)
+            if kind == "link":
+                info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
+                tar.addfile(info)
+            else:
+                info.size = 1
+                tar.addfile(info, io.BytesIO(b"x"))
+
+
+@pytest.mark.parametrize("members", [
+    [("a/w.npz", "file"), ("b/w.npz", "file")],    # another lake's folder
+    [("a/../../evil.npz", "file")],                 # out of the cache
+    [("/abs/w.npz", "file")],
+    [("a/w.npz", "link")],                          # a link
+])
+def test_window_cache_unpack_skips_a_file_with_anything_outside_its_lake(tmp_path, members, capsys):
+    src = tmp_path / "src"
+    src.mkdir()
+    _tar(src / "a.tar", members)
+    _tar(src / "c.tar", [("c/w.npz", "file")])
+    cache = tmp_path / "cache"
+    assert window_cache.unpack(src, cache) == ["c"]
+    assert not (cache / "a").exists() and not (cache / "b").exists() and not (tmp_path / "evil.npz").exists()
+    assert "skipped a.tar" in capsys.readouterr().out
+
+
+def test_window_cache_unpack_skips_a_broken_file_and_a_bad_name(tmp_path, capsys):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.tar").write_bytes(b"not a tar file at all" * 40)
+    _tar(src / "Bad Name.tar", [("Bad Name/w.npz", "file")])
+    cache = tmp_path / "cache"
+    assert window_cache.unpack(src, cache) == []
+    assert not (cache / "a").exists() and not (cache / "Bad Name").exists()
+    out = capsys.readouterr().out
+    assert "skipped a.tar" in out and "skipped Bad Name.tar" in out
+
+
+def test_window_cache_unpack_without_files_is_an_empty_cache(tmp_path):
+    assert window_cache.unpack(tmp_path / "missing", tmp_path / "cache") == []
+
+
+def _gh(release_assets):
+    """A fake gh: `release view` answers with the assets (None: no release yet); records every call."""
+    calls = []
+
+    def run(args):
+        calls.append(args)
+        if args[:2] == ["release", "view"]:
+            if release_assets is None:
+                return 1, ""
+            return 0, json.dumps({"assets": [{"name": n} for n in release_assets]})
+        return 0, ""
+    return run, calls
+
+
+def test_window_cache_publish_uploads_every_lake_and_drops_lakes_no_longer_kept(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("a.tar", "b.tar"):
+        (out / name).write_bytes(b"x")
+    run, calls = _gh(["a.tar", "gone.tar", "README.md"])
+    window_cache.publish(out, "window-cache", run)
+    upload = next(c for c in calls if c[:2] == ["release", "upload"])
+    assert upload[2] == "window-cache" and "--clobber" in upload
+    assert sorted(Path(a).name for a in upload if a.endswith(".tar")) == ["a.tar", "b.tar"]
+    deletes = [c for c in calls if c[:2] == ["release", "delete-asset"]]
+    assert [c[3] for c in deletes] == ["gone.tar"] and all("--yes" in c for c in deletes)
+    assert not any(c[:2] == ["release", "create"] for c in calls)
+    assert all(c[c.index("--repo") + 1] == "owner/repo" for c in calls)
+    assert calls.index(upload) < calls.index(deletes[0]), "a lake is dropped only after the upload went through"
+
+
+def test_window_cache_publish_creates_the_release_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.tar").write_bytes(b"x")
+    run, calls = _gh(None)
+    window_cache.publish(out, "window-cache", run)
+    create = next(c for c in calls if c[:2] == ["release", "create"])
+    assert create[2] == "window-cache" and "--prerelease" in create and create[create.index("--target") + 1] == "main"
+    assert any(c[:2] == ["release", "upload"] for c in calls)
+
+
+def test_window_cache_publish_stops_when_the_upload_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.tar").write_bytes(b"x")
+    calls = []
+
+    def run(args):
+        calls.append(args)
+        if args[:2] == ["release", "view"]:
+            return 0, json.dumps({"assets": [{"name": "gone.tar"}]})
+        return (1, "") if args[:2] == ["release", "upload"] else (0, "")
+    with pytest.raises(SystemExit) as e:
+        window_cache.publish(out, "window-cache", run)
+    assert e.value.code == 1
+    assert not any(c[:2] == ["release", "delete-asset"] for c in calls)
+
+
+def test_window_cache_publish_refuses_an_empty_pack(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    (tmp_path / "out").mkdir()
+    run, calls = _gh([])
+    with pytest.raises(SystemExit):
+        window_cache.publish(tmp_path / "out", "window-cache", run)
+    assert calls == [], "an empty pack would delete every kept lake"

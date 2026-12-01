@@ -10,7 +10,9 @@ description: >
 
 inputs:
   max-new-lakes:
-    description: Fetch at most this many lakes new to the cache in this run (the rest wait for the next run)
+    description: >-
+      Fetch at most this many unpublished lakes new to the cache in this run (the rest wait for the next run); a
+      published lake is always fetched
     required: false
     default: "12"
 
@@ -27,13 +29,22 @@ runs:
         cache-environment: true
         init-shell: bash
 
-    - name: Restore the NISAR window cache
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-      with:
-        path: data/lakes
-        key: lakes-${{ hashFiles('processing/lakes_in.json') }}-${{ github.run_id }}
-        restore-keys: |
-          lakes-
+    - name: Restore the NISAR window cache (the window-cache release, one file per lake)
+      # A release file never expires; the Actions cache did after 7 days unused, and the weekly run can start later
+      # than that. Never fails the run: without the release (the first run), or for a lake whose file is missing or
+      # broken, lakes-fetch fetches that lake in full (a published lake is never held back by the cap).
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        dir="$RUNNER_TEMP/window-cache-in"
+        mkdir -p "$dir"
+        if gh release download window-cache --repo "$GITHUB_REPOSITORY" --pattern '*.tar' --dir "$dir"; then
+          python3 .github/scripts/window_cache.py unpack --from "$dir" --cache data/lakes
+        else
+          echo "::warning::no window cache could be downloaded; every lake is fetched in full"
+        fi
+        rm -rf "$dir"
 
     - name: Write the temporary Earthdata login
       shell: bash
@@ -51,8 +62,9 @@ runs:
       working-directory: processing
       run: python -m sartale.run_pipeline lakes-search
 
-    - name: Fetch the passes (retried once; at most `max-new-lakes` lakes new to the cache per run, 12 by default; 4 passes at once)
-      # A lake with no cached window yet costs a full fetch of every pass; the rest wait for next week's run.
+    - name: Fetch the passes (retried once; at most `max-new-lakes` unpublished lakes new to the cache per run, 12 by default; 4 passes at once)
+      # A lake with no cached window yet costs a full fetch of every pass. The cap holds back only lakes not yet on
+      # the site (they wait for next week's run); a published lake the cache lost is always fetched in full.
       # 4 worker processes, not the default 6: the standard private-repo runner has 2 vCPUs and 7 GB. The reads wait
       # on the network, so 4 keep both cores busy; 4 processes take well under 2 GB; 4 connections stay gentle on NASA.
       shell: bash -el {0}
@@ -81,13 +93,22 @@ runs:
         unset EARTHDATA_USERNAME EARTHDATA_PASSWORD
         python -m sartale.run_pipeline lakes-cache-shrink
 
-    - name: Save the NISAR window cache
-      # only after a fetch that went through; a failed one keeps the last good cache
+    - name: Pack the NISAR window cache (one file per lake)
+      # only after a fetch that went through; a failed one keeps the last good cache. The keep-cache job (write
+      # token, no Earthdata) puts the files in the window-cache release, even when a later step fails.
       if: success()
-      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      shell: bash
+      run: python3 .github/scripts/window_cache.py pack --cache data/lakes --out "$RUNNER_TEMP/window-cache"
+
+    - name: Hand the window cache to the keep-cache job
+      if: success()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        path: data/lakes
-        key: lakes-${{ hashFiles('processing/lakes_in.json') }}-${{ github.run_id }}
+        name: window-cache
+        path: ${{ runner.temp }}/window-cache
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0  # the windows are compressed .npz already
 
     - name: Keep the published lakes.json for the comparison
       shell: bash

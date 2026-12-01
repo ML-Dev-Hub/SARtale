@@ -22,7 +22,7 @@ DEM_MARGIN_M = 3000.0  # DEM read this far past the window, so terrain outside i
 # digits of linear power down to about -42 dB (subnormal below), far finer than the 3 dB water rule.
 WINDOW_MARGIN_M = 1500.0
 CACHE_DTYPE = "float16"
-FETCH_NEW_LAKES_PER_RUN = 12  # the weekly refresh fetches at most this many lakes new to the cache (lakes-fetch)
+FETCH_NEW_LAKES_PER_RUN = 12  # the weekly refresh fetches at most this many unpublished lakes new to the cache (lakes-fetch)
 BRIGHT_PASS_DB = 3.0  # a pass whose window-median HH is further than this from its track median is excluded
 # Second per-track screen (ruling R-F1): robust z-score, (value - track median) / max(1.4826 * MAD, floor),
 # of each pass's window dark-pixel share and window-median HV. |z| > OUTLIER_Z excludes the pass.

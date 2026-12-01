@@ -72,12 +72,15 @@ CHECK_WORKERS = 4  # lakes-check threads by default (--workers)
 
 
 def fetch_all(lakes, doc: dict, out: Path, session, fetch=fetch_lake_passes,
-              max_new_lakes: int | None = None, workers: int = 1, session_factory=None) -> list[str]:
+              max_new_lakes: int | None = None, workers: int = 1, session_factory=None,
+              published: set[str] | frozenset[str] = frozenset()) -> list[str]:
     """Fetch pass by pass so one persistent failure does not stop the run. Returns one note per failed pass.
 
-    `max_new_lakes`: fetch at most this many lakes that have no cached window yet (`is_new_lake`), in register order;
-    the rest wait for the next run (a note says how many). Lakes already in the cache are always fetched. None: no
-    limit. Which lakes are new is settled before the first pass is read.
+    `max_new_lakes`: fetch at most this many lakes that have no cached window yet (`is_new_lake`) and are not in
+    `published` (the lake ids of the published lakes.json), in register order; the rest wait for the next run (a note
+    says how many). Lakes already in the cache are always fetched, and so are published lakes the cache has lost (a
+    note says how many were fetched in full): holding those back would empty them on the site. None: no limit. Which
+    lakes are new is settled before the first pass is read.
 
     `workers`: 1 fetches in this process with `session`, one pass after the other. More reads that many passes at once
     in worker processes (`_ParallelFetch`), each with its own session from `session_factory` (default
@@ -87,7 +90,9 @@ def fetch_all(lakes, doc: dict, out: Path, session, fetch=fetch_lake_passes,
     import time
 
     failures, total, t0 = [], 0.0, time.time()
-    new = [lake.id for lake in lakes if lake.id in doc and is_new_lake(out, lake.id)]
+    uncached = [lake.id for lake in lakes if lake.id in doc and is_new_lake(out, lake.id)]
+    refill = [lid for lid in uncached if lid in published]
+    new = [lid for lid in uncached if lid not in published]
     waiting = set(new[max_new_lakes:]) if max_new_lakes is not None else set()
     plan: list = []  # per lake in register order: a note, or (lake, its passes)
     for lake in lakes:
@@ -128,6 +133,8 @@ def fetch_all(lakes, doc: dict, out: Path, session, fetch=fetch_lake_passes,
         if pool is not None:
             pool.close()
     print(f"total {total:.1f} MB in {time.time() - t0:.0f} s")
+    if refill:
+        print(f"{len(refill)} published lakes had no cached window and were fetched in full: " + ", ".join(refill))
     if waiting:
         print(f"{len(waiting)} new lakes wait for the next run (at most {max_new_lakes} new lakes per run): "
               + ", ".join(lid for lid in new if lid in waiting))
@@ -261,8 +268,10 @@ def cmd_lakes_fetch(args) -> None:
 
     lakes = load_lakes(Path(args.lakes_in))
     doc = json.loads(Path(args.passes).read_text(encoding="utf-8"))["lakes"]
+    site = Path(args.published)
+    published = {lk["id"] for lk in json.loads(site.read_text(encoding="utf-8"))["lakes"]} if site.is_file() else set()
     if fetch_all(lakes, doc, Path(args.out), requests.Session(), max_new_lakes=args.max_new_lakes,
-                 workers=args.workers):
+                 workers=args.workers, published=published):
         sys.exit(1)
 
 
@@ -773,8 +782,12 @@ def build_parser() -> argparse.ArgumentParser:
     lf.add_argument("--passes", default=str(REPO_ROOT / "data" / "lakes" / "passes.json"))
     lf.add_argument("--out", default=str(REPO_ROOT / "data" / "lakes"))
     lf.add_argument("--max-new-lakes", type=int, default=None,
-                    help="fetch at most N lakes with no cached window yet; the rest wait for the next run (the "
-                         f"weekly refresh passes {config.FETCH_NEW_LAKES_PER_RUN}; default: no limit)")
+                    help="fetch at most N lakes with no cached window yet that are not published; the rest wait for "
+                         f"the next run (the weekly refresh passes {config.FETCH_NEW_LAKES_PER_RUN}; default: no "
+                         "limit). A published lake is always fetched")
+    lf.add_argument("--published", default=str(REPO_ROOT / "app" / "public" / "data" / "lakes.json"),
+                    help="the published lakes.json: its lakes are never held back by --max-new-lakes (none when the "
+                         "file is missing)")
     lf.add_argument("--workers", type=_positive, default=FETCH_WORKERS,
                     help=f"passes read at once, in worker processes (default {FETCH_WORKERS}; 1: one after the other "
                          "in this process)")

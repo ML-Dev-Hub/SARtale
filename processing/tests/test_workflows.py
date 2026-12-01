@@ -23,6 +23,9 @@ def jobs_of(doc):
     return (doc.get("jobs") or {}).items()
 
 
+KEEP_CACHE = "keep-cache"  # the one write job that never touches main: it keeps the window cache in a release
+
+
 def test_workflows_exist():
     assert WORKFLOWS, "no workflow files found"
 
@@ -81,7 +84,7 @@ def test_data_jobs_share_concurrency(path):
         writes = perms == "write-all" or (
             isinstance(perms, dict) and perms.get("contents") == "write"
         )
-        if not writes:
+        if not writes or job_name == KEEP_CACHE:  # keep-cache writes release files only (its own test)
             continue
         conc = job.get("concurrency") or doc.get("concurrency")
         assert conc, f"{path.name}:{job_name} writes data without concurrency"
@@ -231,10 +234,37 @@ def test_rebuild_jobs_cannot_write_and_writers_have_no_earthdata():
             if env_name(job) == "earthdata":
                 assert not writes(job, doc), f"{path.name}:{job_name} holds Earthdata and a write token"
                 assert job["concurrency"] == {"group": "sartale-rebuild", "cancel-in-progress": False}
-            if writes(job, doc):
+            if writes(job, doc) and job_name != KEEP_CACHE:
                 assert "EARTHDATA" not in yaml.safe_dump(job), f"{path.name}:{job_name}"
                 assert not any(runs_rebuild(s) for s in job["steps"]), f"{path.name}:{job_name} builds"
                 assert job["concurrency"] == {"group": "sartale-data", "cancel-in-progress": False}
+
+
+@pytest.mark.parametrize("path", (LAKE_ACCEPT, REFRESH), ids=lambda p: p.name)
+def test_keep_cache_only_uploads_the_window_cache_to_its_release(path):
+    """The window cache outlives the 7-day Actions cache in the window-cache release. The job that writes it holds a
+    write token but no Earthdata, builds nothing, never touches main, and runs in its own queue (a third job pending
+    in sartale-data would cancel a pending publish)."""
+    doc = load(path)
+    job = doc["jobs"][KEEP_CACHE]
+    assert [k for k, j in jobs_of(doc) if writes(j, doc) and k not in ("publish", "check")] == [KEEP_CACHE]
+    assert job["needs"] == "rebuild" and job["if"] == "always() && needs.rebuild.outputs.started == 'true'"
+    assert job["permissions"] == {"contents": "write"}
+    assert job["concurrency"] == {"group": "sartale-window-cache", "cancel-in-progress": False}
+    assert "environment" not in job and "secrets." not in yaml.safe_dump(job) and "EARTHDATA" not in yaml.safe_dump(job)
+    steps = job["steps"]
+    assert not any(runs_rebuild(s) for s in steps)
+    text = yaml.safe_dump(job)
+    for word in ("commit-data.sh", "git push", "gh workflow run", "gh issue"):
+        assert word not in text, word
+    down = next(s for s in steps if str(s.get("uses", "")).startswith("actions/download-artifact@"))
+    assert down["id"] == "windows" and down["continue-on-error"] is True
+    assert down["with"] == {"name": "window-cache", "path": "${{ runner.temp }}/window-cache"}
+    (keep,) = [s for s in steps if "run" in s]
+    assert keep["if"] == "steps.windows.outcome == 'success'"
+    assert keep["run"].strip() == ('python3 .github/scripts/window_cache.py publish --from "$RUNNER_TEMP/window-cache" '
+                                   "--release window-cache")
+    assert keep["env"] == {"GH_TOKEN": "${{ github.token }}"}
 
 
 def test_rebuilt_data_travel_as_a_checked_artifact():
@@ -412,12 +442,22 @@ def test_rebuild_action_order():
     assert "--dry-run" not in runs[shrink]
     assert "unset EARTHDATA_USERNAME EARTHDATA_PASSWORD" in runs[shrink]
     assert any(u.startswith("mamba-org/setup-micromamba@") for u in uses)
-    restore = next(s for s in steps if str(s.get("uses", "")).startswith("actions/cache/restore@"))
-    assert restore["with"]["path"] == "data/lakes"
-    assert restore["with"]["key"] == "lakes-${{ hashFiles('processing/lakes_in.json') }}-${{ github.run_id }}"
-    assert restore["with"]["restore-keys"].strip() == "lakes-"
-    save = next(s for s in steps if str(s.get("uses", "")).startswith("actions/cache/save@"))
-    assert save["if"] == "success()", "a failed fetch does not overwrite the cache"
+    # the window cache lives in the window-cache release (an Actions cache expires after 7 days unused): restored
+    # before the fetch, failing soft, with the read-only token; packed and handed to keep-cache after the shrink
+    assert not any(u.startswith("actions/cache/") for u in uses), "no expiring Actions cache for the windows"
+    restore = at("window_cache.py unpack")
+    assert restore < at("lakes-fetch") and restore < at("printf 'machine urs.earthdata")
+    assert "gh release download window-cache" in runs[restore] and "--pattern '*.tar'" in runs[restore]
+    assert "::warning::" in runs[restore] and "exit 1" not in runs[restore], "no cache never stops the run"
+    assert steps[restore]["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    pack = at("window_cache.py pack")
+    assert shrink < pack < at("lakes-build")
+    assert steps[pack]["if"] == "success()", "a failed fetch does not overwrite the cache"
+    up = next(i for i, u in enumerate(uses) if u.startswith("actions/upload-artifact@"))
+    assert pack < up < at("lakes-build") and steps[up]["if"] == "success()"
+    assert steps[up]["with"]["name"] == "window-cache" and steps[up]["with"]["retention-days"] == 1
+    assert steps[up]["with"]["path"] == "${{ runner.temp }}/window-cache"
+    assert '--out "$RUNNER_TEMP/window-cache"' in runs[pack]
     for s in steps:
         if "run" in s:
             assert "shell" in s, "composite run steps need a shell"
@@ -492,7 +532,7 @@ def test_data_jobs_start_deploy_through_commit_script():
     for path in DATA_WORKFLOWS:
         for job_name, job in jobs_of(load(path)):
             perms = job.get("permissions") or {}
-            if perms.get("contents") == "write":
+            if perms.get("contents") == "write" and job_name != KEEP_CACHE:
                 assert perms.get("actions") == "write", f"{path.name}:{job_name} cannot start deploy.yml"
                 assert any("commit-data.sh" in (s.get("run") or "") for s in job["steps"])
 

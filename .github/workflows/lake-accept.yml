@@ -207,6 +207,38 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  keep-cache:
+    # puts the rebuild's NISAR window cache in the window-cache release, also when a step after the fetch failed (the
+    # windows are still good). Writes only release files, never main: its own queue, so it never waits on or pushes
+    # out a data job in sartale-data. A rebuild that decided not to build hands over no cache: nothing to keep.
+    needs: rebuild
+    if: always() && needs.rebuild.outputs.started == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: sartale-window-cache
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - id: windows  # none when the fetch failed or nothing was rebuilt: the release keeps the last good cache
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: window-cache
+          path: ${{ runner.temp }}/window-cache
+
+      - name: Keep the window cache in the window-cache release
+        if: steps.windows.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/window_cache.py publish --from "$RUNNER_TEMP/window-cache" --release window-cache
+
   publish:
     needs: [gate, rebuild]
     # refusals, a finished rebuild, and every rebuild failure or timeout (reported from here). A rebuild that

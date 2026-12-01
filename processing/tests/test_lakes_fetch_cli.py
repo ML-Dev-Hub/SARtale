@@ -68,3 +68,43 @@ def test_lakes_fetch_cli_passes_max_new_lakes(tmp_path, monkeypatch):
     assert seen["max_new_lakes"] == 12
     run_pipeline.main(["lakes-fetch", "--passes", str(passes), "--out", str(tmp_path)])
     assert seen["max_new_lakes"] is None
+
+
+def test_published_lakes_are_never_held_back(tmp_path, capsys):
+    """A lake already on the site that has no cached window (the cache was lost) is fetched in full whatever the cap:
+    the cap only holds back lakes new to the register, so a lost cache never empties a published lake."""
+    from sartale.remote import cache_path
+
+    lakes = [_lake(f"n{i:02d}") for i in range(15)]
+    published = {f"n{i:02d}" for i in range(0, 15, 2)}  # 8 of the 15, none cached
+    doc = {lk.id: {"156A": [_row("2026-07-01")]} for lk in lakes}
+    written = []
+
+    def fake_fetch(lake, passes, out, session, stats):
+        paths = [cache_path(out, lake.id, p) for p in passes]
+        written.extend(paths)
+        return paths
+
+    run_pipeline.fetch_all(lakes, doc, tmp_path, session=None, fetch=fake_fetch, max_new_lakes=2,
+                           published=published)
+    fetched = {p.parent.name for p in written}
+    assert fetched == published | {"n01", "n03"}  # every published lake, then the first 2 unpublished ones
+    out = capsys.readouterr().out
+    assert "5 new lakes wait for the next run (at most 2 new lakes per run): n05, n07, n09, n11, n13" in out
+    assert "8 published lakes had no cached window and were fetched in full" in out
+
+
+def test_lakes_fetch_cli_reads_the_published_lakes(tmp_path, monkeypatch):
+    import json
+    seen = {}
+    monkeypatch.setattr(run_pipeline, "fetch_all", lambda lakes, doc, out, session, **kw: seen.update(kw) or [])
+    monkeypatch.setattr(run_pipeline, "load_lakes", lambda p: [])
+    passes = tmp_path / "passes.json"
+    passes.write_text(json.dumps({"lakes": {}}), encoding="utf-8")
+    site = tmp_path / "lakes.json"
+    site.write_text(json.dumps({"lakes": [{"id": "attabad"}, {"id": "passu"}]}), encoding="utf-8")
+    run_pipeline.main(["lakes-fetch", "--passes", str(passes), "--out", str(tmp_path), "--published", str(site)])
+    assert seen["published"] == {"attabad", "passu"}
+    run_pipeline.main(["lakes-fetch", "--passes", str(passes), "--out", str(tmp_path),
+                       "--published", str(tmp_path / "none.json")])
+    assert seen["published"] == set(), "no published lakes.json (a first build): nothing is published"
